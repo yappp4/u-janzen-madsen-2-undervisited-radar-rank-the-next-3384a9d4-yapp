@@ -11,24 +11,28 @@ answer JSON {"ranked": [...]} to /output/<id>.out.  With two argv paths
 and writes the answer JSON to stdout.  Pure stdlib, offline, deterministic.
 
 Method (per eligible game):
-  * Recent level L: fitted value at the most recent day from a log-linear
-    trend fit over the last 7 daily counts, so the run-rate follows the
-    game's own ramp instead of a raw average.
-  * Trend r: the same fit's slope, capped at +10%/day, so a steady ramp
-    projects forward while a fading launch does not.
-  * Projected 30-day visits P = L * sum((1+r)^t for t in 0..29).
-  * Need N = 100000 - visits.  Ratio R = P / N: the game only qualifies
-    when R clears 1.5 (adapted to the week's platform drift).
+  * Ramp readout: a log-linear fit over the game's nonzero daily counts
+    -- the whole stretch it actually existed, never padded with zeros --
+    gives the current run-rate and a daily growth rate, capped at
+    +15%/day and floored at -3%/day.  Fitting only days with traffic
+    keeps a fresh launch honest instead of drowning its level in
+    pre-release zeros, and keeps the slope a property of the game.
+  * Short-history rule: fewer than 5 nonzero days earns no compounding
+    at all -- the projection is the flat run-rate times 30 days.  A
+    4-day launch ramp looks explosive to a trend fit but carries no
+    evidence it will hold; it must clear the bar on level alone.
+  * Fade checks, applied as a chain of discounts: one day dominating
+    the recent week; the last three nonzero days falling hard; the last
+    day far below the three before it; the second half weaker than the
+    first.  A smooth, still-rising ramp collects no discount at all.
   * Staying power multiplies the projection: favorites share and session
-    length (a game people favorite and stay in keeps its growth; a game
-    nobody favorites fades), and a small bonus for young, still-rising
-    games.  A single-day spike dominating the recent window discounts
-    the level hard (dominance penalty).
-  * Only games with R above a threshold are listed, strongest first, so a
-    quiet week or a week with no breakout yields a short list or an empty
-    one instead of a padded guess.  The threshold adapts slightly to the
-    week: when the whole platform drifts up (viral week) the bar drops a
-    little, when it drifts down (quiet week) it rises.
+    length (a game people favorite and stay in keeps its growth), plus a
+    small bonus for young, still-rising games.
+  * A flat pick bar of 2.5: only games whose projection is at least 2.5x
+    the gap to 100,000 qualify, strongest first.  The bar never moves
+    with the week -- the week's median drift does not separate breakout
+    weeks from quiet ones.  A quiet week yields a short list or an empty
+    one instead of padded guesses; an empty list is a valid answer.
 """
 
 import json
@@ -37,42 +41,45 @@ import os
 import sys
 from glob import glob
 
-ELIGIBLE_MAX = 25000
-BREAKOUT_TARGET = 100000
-MAX_PICKS = 10
-HORIZON_DAYS = 30
+VISIT_CEILING = 25000
+BREAKOUT_LINE = 100000
+SHORTLIST_CAP = 10
+FORECAST_DAYS = 30
+SLOPE_CAP = 0.15
+SLOPE_FLOOR = -0.03
+HISTORY_FLOOR = 5
+PICK_BAR = 2.5
 
 
-def _fit_trend(daily, cap=0.10):
-    """Log-linear trend fit on the last 7 days.
+def _ramp_fit(counts, cap=SLOPE_CAP):
+    """Log-linear fit on nonzero daily counts; returns (run_rate, rate).
 
-    Fits log(d + 1) = a + b*t by least squares and returns (level, slope)
-    where level is the fitted value at the most recent day -- the game's
-    current run-rate implied by its own trend, not a raw average.  Using
-    only the last 7 days (and capping the slope at +10%/day) keeps one
-    good week from projecting into fantasy, while a steady ramp still
-    compounds forward.  The fit runs on raw counts, so a game released
-    fewer than 7 days ago still gets a (capped) launch slope.
+    Fits log(c + 1) = a + b*t by least squares over the nonzero days
+    only and returns the fitted value at the most recent day -- the
+    game's current run-rate implied by its own ramp -- together with
+    the daily growth rate, capped above at +15%/day and floored at
+    -3%/day.  A series too short to fit (under 3 nonzero days) returns
+    its plain mean with a zero rate.
     """
-    vals = [max(0, int(v)) for v in daily[-7:]]
+    vals = [max(0, int(v)) for v in counts]
     n = len(vals)
     if n == 0:
         return 0.0, 0.0
     if n < 3:
         return float(sum(vals)) / n, 0.0
     ys = [math.log(v + 1.0) for v in vals]
-    mx = (n - 1) / 2.0
-    my = sum(ys) / n
-    num = sum((x - mx) * (y - my) for x, y in enumerate(ys))
-    den = sum((x - mx) ** 2 for x in range(n))
-    slope = num / den if den else 0.0
-    slope = max(-0.03, min(cap, slope))
-    intercept = my - slope * mx
-    level = math.exp(intercept + slope * (n - 1)) - 1.0
-    return max(0.0, level), slope
+    mid = (n - 1) / 2.0
+    mean_y = sum(ys) / n
+    num = sum((x - mid) * (y - mean_y) for x, y in enumerate(ys))
+    den = sum((x - mid) ** 2 for x in range(n))
+    rate = num / den if den else 0.0
+    rate = max(SLOPE_FLOOR, min(cap, rate))
+    start = mean_y - rate * mid
+    run_rate = math.exp(start + rate * (n - 1)) - 1.0
+    return max(0.0, run_rate), rate
 
 
-def _spike_share(daily):
+def _dominant_share(daily):
     """Largest single day's share of the last week's total visits."""
     vals = [max(0, int(v)) for v in daily[-7:]]
     total = sum(vals)
@@ -81,7 +88,7 @@ def _spike_share(daily):
     return max(vals) / total
 
 
-def _quality_factor(game, visits):
+def _staying_power(game, visits):
     """Staying-power multiplier from favorites share and session length.
 
     Favorites share (favorites/visits) and average session minutes are the
@@ -103,7 +110,7 @@ def _quality_factor(game, visits):
     return max(0.70, min(1.30, factor))
 
 
-def _age_factor(game, growth7):
+def _youth_lift(game, half_growth):
     """Small bonus for young games that are still rising.
 
     A game a few days old with a rising window is a launch finding its
@@ -113,137 +120,118 @@ def _age_factor(game, growth7):
     age = int(game.get("days_since_release", 0) or 0)
     if age <= 0:
         return 1.0
-    if age <= 14 and growth7 > 1.3:
+    if age <= 14 and half_growth > 1.3:
         return 1.12
-    if age <= 30 and growth7 > 1.6:
+    if age <= 30 and half_growth > 1.6:
         return 1.06
     if age >= 180:
         return 0.95
     return 1.0
 
 
-def score_game(game):
-    """Projected breakout ratio for one eligible game, or None to skip.
+def _fade_chain(daily, nonzero):
+    """Discount factors for a fading or spiking series, strongest first.
 
-    Returns (ratio, level, slope) where ratio is projected 30-day visits
-    divided by the visits still needed to reach 100,000.  Ratio >= 1
-    means the recent run-rate, sustained, covers the gap.
+    Returns a list of multipliers in (0, 1].  Each entry answers one
+    question about the series' shape: is one day most of the recent
+    week (spike, not a run-rate)?  Are the last three nonzero days
+    falling hard (a spike already decaying)?  Is the last day far below
+    the three before it?  Is the second half weaker than the first
+    (a launch already fading)?  A smooth, still-rising ramp collects
+    no discounts at all.
     """
-    visits = int(game.get("visits", 0) or 0)
-    if visits < 0 or visits >= ELIGIBLE_MAX:
-        return None
-    daily = [max(0, int(v)) for v in (game.get("daily_visits") or [])]
-    if not daily:
-        return None
+    chain = []
+    share = _dominant_share(daily)
+    if share >= 0.6:
+        chain.append(0.35)
+    elif share >= 0.45:
+        chain.append(0.6)
+    elif share >= 0.35:
+        chain.append(0.8)
+    if len(nonzero) >= 3:
+        first, second, third = nonzero[-3], nonzero[-2], nonzero[-1]
+        if first > second > third and third < 0.7 * first:
+            chain.append(0.4)
+    if len(daily) >= 4 and sum(daily[-4:-1]) > 0:
+        last_vs_prev = daily[-1] / (sum(daily[-4:-1]) / 3.0)
+        if last_vs_prev < 0.5:
+            chain.append(0.4)
+        elif last_vs_prev < 0.7:
+            chain.append(0.65)
     n = len(daily)
     half = max(1, n // 2)
-    first = sum(daily[:half])
-    last = sum(daily[half:])
-    growth7 = last / first if first > 0 else (float("inf") if last > 0 else 0.0)
-    # A game with no visits at all in the window has nothing to project.
-    if last <= 0 and max(daily) <= 0:
-        return None
-
-    recent = daily[-7:]
-    level, slope = _fit_trend(daily)
-    spike_share = _spike_share(daily)
-    if level <= 0:
-        return None
-
-    # Projected 30-day visits at the recent level growing at the slope.
-    if abs(slope) < 1e-9:
-        projected = level * HORIZON_DAYS
-    else:
-        projected = level * ((1.0 + slope) ** HORIZON_DAYS - 1.0) / slope
-    projected = max(0.0, projected)
-
-    # Single-day dominance: if one day is most of the recent window, the
-    # level is a spike, not a run-rate -- discount hard.
-    if spike_share >= 0.6:
-        projected *= 0.35
-    elif spike_share >= 0.45:
-        projected *= 0.6
-    elif spike_share >= 0.35:
-        projected *= 0.8
-
-    # A launch that is already fading (last week below first week) cannot
-    # be saved by a good level: cut the projection.
-    if growth7 < 0.8:
-        projected *= 0.6
-    elif growth7 < 1.0:
-        projected *= 0.85
-
-    projected *= _quality_factor(game, visits)
-    projected *= _age_factor(game, growth7)
-
-    need = BREAKOUT_TARGET - visits
-    if need <= 0:
-        return None
-    return projected / need, level, slope
+    first_half = sum(daily[:half])
+    second_half = sum(daily[half:])
+    half_growth = (second_half / first_half if first_half > 0
+                   else (float("inf") if second_half > 0 else 0.0))
+    if half_growth < 0.8:
+        chain.append(0.6)
+    elif half_growth < 1.0:
+        chain.append(0.85)
+    return chain, half_growth
 
 
-def _week_threshold(games, base=1.5):
-    """Pick threshold for this snapshot, adapted to the week's drift.
+def _breakout_quotient(game):
+    """Projected 30-day visits over the visits still needed, or None.
 
-    Median week-over-week growth of eligible games reveals the week type:
-    a viral week lifts the whole platform (bar drops a little so real
-    breakouts are not missed), a quiet week drags it down (bar rises so
-    weak names are not padded in).  A week with no breakout is slower and
-    weaker still, so its games rarely clear even the raised bar.
+    Returns (quotient, run_rate, daily_rate).  The quotient is the
+    compounded 30-day projection divided by (100,000 - visits); 1.0
+    means the recent run-rate, sustained, exactly covers the gap.  The
+    short-history rule and the fade chain above decide how much of the
+    raw projection survives before the quotient is taken.
     """
-    growths = []
-    for g in games:
-        visits = int(g.get("visits", 0) or 0)
-        if visits < 0 or visits >= ELIGIBLE_MAX:
-            continue
-        daily = [max(0, int(v)) for v in (g.get("daily_visits") or [])]
-        if len(daily) < 4:
-            continue
-        half = max(1, len(daily) // 2)
-        first = sum(daily[:half])
-        last = sum(daily[half:])
-        if first > 0:
-            growths.append(last / first)
-    if not growths:
-        return base
-    growths.sort()
-    med = growths[len(growths) // 2]
-    if med >= 1.6:
-        return base * 0.85
-    if med >= 1.3:
-        return base * 0.95
-    if med <= 0.8:
-        return base * 1.15
-    if med <= 1.0:
-        return base * 1.05
-    return base
+    visits = int(game.get("visits", 0) or 0)
+    if visits < 0 or visits >= VISIT_CEILING:
+        return None
+    daily = [max(0, int(v)) for v in (game.get("daily_visits") or [])]
+    if not daily or max(daily) <= 0:
+        return None
+    nonzero = [v for v in daily if v > 0]
+    run_rate, daily_rate = _ramp_fit(nonzero)
+    if run_rate <= 0:
+        return None
+    if len(nonzero) < HISTORY_FLOOR or abs(daily_rate) < 1e-9:
+        # Too little history to trust a trend, or a flat series:
+        # project the run-rate flat for 30 days, no compounding.
+        projected = run_rate * FORECAST_DAYS
+    else:
+        projected = run_rate * ((1.0 + daily_rate) ** FORECAST_DAYS - 1.0) / daily_rate
+    projected = max(0.0, projected)
+    discounts, half_growth = _fade_chain(daily, nonzero)
+    for factor in discounts:
+        projected *= factor
+    projected *= _staying_power(game, visits)
+    projected *= _youth_lift(game, half_growth)
+    gap = BREAKOUT_LINE - visits
+    if gap <= 0:
+        return None
+    return projected / gap, run_rate, daily_rate
 
 
-def rank_games(snapshot):
-    """Return the ranked list of game ids (at most MAX_PICKS)."""
+def _shortlist(snapshot):
+    """Return the ranked list of game ids (at most SHORTLIST_CAP)."""
     games = snapshot.get("games") or []
     if not isinstance(games, list):
         return []
-    threshold = _week_threshold(games)
-    scored = []
+    ranked = []
     for game in games:
         if not isinstance(game, dict):
             continue
         gid = game.get("id")
         if not isinstance(gid, str) or not gid:
             continue
-        result = score_game(game)
+        result = _breakout_quotient(game)
         if result is None:
             continue
-        ratio, _level, _slope = result
-        if ratio >= threshold:
-            scored.append((ratio, gid))
+        quotient, _rate, _slope = result
+        if quotient >= PICK_BAR:
+            ranked.append((quotient, gid))
     # Strongest first; id breaks ties so the output is deterministic.
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [gid for _ratio, gid in scored[:MAX_PICKS]]
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [gid for _quotient, gid in ranked[:SHORTLIST_CAP]]
 
 
-def process_text(text):
+def _answer(text):
     """Parse one snapshot document and return the answer dict."""
     try:
         snapshot = json.loads(text)
@@ -251,24 +239,26 @@ def process_text(text):
         return {"ranked": []}
     if not isinstance(snapshot, dict):
         return {"ranked": []}
-    return {"ranked": rank_games(snapshot)}
+    return {"ranked": _shortlist(snapshot)}
 
 
-def _process_file(in_path, out_path):
+def _write_pair(in_path, out_path):
     with open(in_path, "r", encoding="utf-8-sig") as fh:
         text = fh.read()
-    answer = process_text(text)
+    answer = _answer(text)
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(answer) + "\n")
+    # Outputs are collected as another user: leave the file readable.
+    os.chmod(out_path, 0o644)
 
 
 def main(argv):
     # Explicit pair: main.py <input> <output> (local runs, graders).
     if len(argv) >= 3:
-        _process_file(argv[1], argv[2])
+        _write_pair(argv[1], argv[2])
         return 0
     # Harness mode: /input/<id>.in -> /output/<id>.out.
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
@@ -277,11 +267,11 @@ def main(argv):
     if inputs:
         for in_path in inputs:
             case = os.path.splitext(os.path.basename(in_path))[0]
-            _process_file(in_path, os.path.join(out_dir, case + ".out"))
+            _write_pair(in_path, os.path.join(out_dir, case + ".out"))
         return 0
     # Fallback: snapshot on stdin, answer JSON on stdout.
     text = sys.stdin.read()
-    sys.stdout.write(json.dumps(process_text(text)) + "\n")
+    sys.stdout.write(json.dumps(_answer(text)) + "\n")
     return 0
 
 
